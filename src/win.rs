@@ -13,7 +13,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -410,26 +411,54 @@ fn monitor_rect(h: HWND) -> RECT {
 }
 
 thread_local! {
-    /// Mouse-ups on our windows since the last `take_clicks`: (window, right button, Shift held).
-    static CLICKS: std::cell::RefCell<Vec<(Hwnd, bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Mouse-ups on our windows since the last `take_clicks`: (window, right button).
+    static CLICKS: std::cell::RefCell<Vec<(Hwnd, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The focusable window (the menu) lost focus or got Esc since the last `take_dismissed`.
+    static DISMISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Since the last `take_tray`: the tray icon was clicked, or explorer restarted and lost it.
+    static TRAY: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+const TRAY_MSG: u32 = WM_APP + 1;
+
+/// Sent to every top-level window when explorer (re)creates the taskbar, e.g. after it crashed.
+fn taskbar_created() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            // Shift as it was at the click: by the time the dock handles it, the key may be up again.
-            let shift = wp.0 & 0x0004 != 0; // MK_SHIFT
-            CLICKS.with_borrow_mut(|c| c.push((h.0 as Hwnd, msg == WM_RBUTTONUP, shift)));
+            CLICKS.with_borrow_mut(|c| c.push((h.0 as Hwnd, msg == WM_RBUTTONUP)));
+            LRESULT(0)
+        }
+        WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
+            DISMISSED.set(true);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
+            DISMISSED.set(true);
+            LRESULT(0)
+        }
+        // Without NOTIFYICON_VERSION_4, lp is the mouse message on the icon.
+        TRAY_MSG if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => {
+            TRAY.set((true, TRAY.get().1));
+            LRESULT(0)
+        }
+        _ if msg == taskbar_created() => {
+            TRAY.set((TRAY.get().0, true));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
 }
 
-/// A topmost window that never takes focus and stays out of the taskbar and Alt+Tab, drawn with `Canvas::show`.
-/// Its fully transparent pixels let the mouse through.
-pub fn create_window() -> Hwnd {
+/// A topmost window that stays out of the taskbar and Alt+Tab, drawn with `Canvas::show`. It never takes
+/// focus unless `focusable` (a menu, which must see Esc and clicks elsewhere). Fully transparent pixels let
+/// the mouse through.
+pub fn create_window(focusable: bool) -> Hwnd {
     unsafe {
         let class = w!("Oxidock");
         let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
@@ -442,7 +471,7 @@ pub fn create_window() -> Hwnd {
             ..Default::default()
         };
         RegisterClassExW(&wc); // fails harmlessly once the class exists
-        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if focusable { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
         let h = CreateWindowExW(ex, class, w!("oxidock"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None);
         h.map_or(0, |h| h.0 as Hwnd)
     }
@@ -469,8 +498,69 @@ pub fn pump() {
     }
 }
 
-pub fn take_clicks() -> Vec<(Hwnd, bool, bool)> {
+pub fn take_clicks() -> Vec<(Hwnd, bool)> {
     CLICKS.with_borrow_mut(std::mem::take)
+}
+
+pub fn take_dismissed() -> bool {
+    DISMISSED.replace(false)
+}
+
+/// (tray icon clicked, tray icon lost to an explorer restart) since the last call.
+pub fn take_tray() -> (bool, bool) {
+    TRAY.replace((false, false))
+}
+
+/// The tray's icon size in px: 16 at 100 % scaling, 20 at 125 %, ...
+pub fn tray_icon_size() -> usize {
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as usize
+}
+
+/// Shows a `size`×`size` icon (BGRA, straight alpha, top row first) in the notification area. Clicks on it
+/// reach window `h`, see [`take_tray`]. Adding it again replaces it.
+pub fn add_tray_icon(h: Hwnd, size: usize, bgra: &[u8]) {
+    unsafe {
+        let s = size as i32;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: s,
+                biHeight: -s, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len().min(size * size * 4));
+        let mask = CreateBitmap(s, s, 1, 1, None); // unused with a 32-bit colour bitmap, but required
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() });
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        let Ok(icon) = icon else { return };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd(h),
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY_MSG,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "oxidock".encode_utf16().collect();
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let _ = DestroyIcon(icon); // the shell keeps its own copy
+    }
+}
+
+pub fn remove_tray_icon(h: Hwnd) {
+    let nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd(h), uID: 1, ..Default::default() };
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
 /// Waits for the next screen refresh while animating, else for `ms` or until a window message arrives.
@@ -719,25 +809,6 @@ pub fn minimize(h: Hwnd) {
 /// Asks a window to close, as its own × button would.
 pub fn close_window(h: Hwnd) {
     let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-}
-
-/// Shows a menu of `(text, ticked)` items at the cursor and waits for a choice; `None` if dismissed.
-/// An empty text makes a separator.
-pub fn popup_menu(owner: Hwnd, items: &[(&str, bool)]) -> Option<usize> {
-    let (x, y) = cursor()?;
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (i, &(text, ticked)) in items.iter().enumerate() {
-            let flags = if text.is_empty() { MF_SEPARATOR } else if ticked { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(text));
-        }
-        // The owner must be in front, or the menu doesn't close when clicking elsewhere.
-        let _ = SetForegroundWindow(hwnd(owner));
-        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, None, hwnd(owner), None);
-        let _ = PostMessageW(Some(hwnd(owner)), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        (id.0 as usize).checked_sub(1)
-    }
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");

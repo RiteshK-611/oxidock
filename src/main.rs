@@ -73,8 +73,6 @@ enum Action {
     Menu(String, win::Hwnd),
     Activate(win::Hwnd),
     CloseWindow(win::Hwnd),
-    /// oxidock's own menu, owned by this bar window.
-    DockMenu(win::Hwnd),
 }
 
 // Vector versions of the native Start / Search / Task View icons, so they stay sharp when magnified.
@@ -116,7 +114,7 @@ struct Tick<'a> {
     apps: &'a [App],
     fg: win::Hwnd,
     bounces: &'a HashMap<String, f64>,
-    clicks: &'a [(win::Hwnd, bool, bool)],
+    clicks: &'a [(win::Hwnd, bool)],
 }
 
 /// The app icon under the cursor, and where its previews open (physical px: centre x, bottom y).
@@ -147,7 +145,7 @@ impl Drop for Bar {
 
 impl Bar {
     fn new(monitor: win::Monitor) -> Self {
-        let hwnd = win::create_window();
+        let hwnd = win::create_window(false);
         win::set_shown(hwnd, true);
         Self {
             monitor,
@@ -269,13 +267,11 @@ impl Bar {
         // Over the previews, their icon stays the hovered one.
         let hovered = if hold { entries.iter().position(|e| Some(e.key) == preview) } else { hovered };
 
-        for &(_, right, shift) in f.clicks.iter().filter(|c| c.0 == self.hwnd) {
+        for &(_, right) in f.clicks.iter().filter(|c| c.0 == self.hwnd) {
             match hovered {
-                Some(i) if !right => actions.push(Action::Click(entries[i].key.to_string())),
-                Some(i) if !shift => actions.push(Action::Menu(entries[i].key.to_string(), tb.hwnd)),
-                // Empty dock, or Shift held: oxidock's own menu.
-                _ if right => actions.push(Action::DockMenu(self.hwnd)),
-                _ => {}
+                Some(i) if right => actions.push(Action::Menu(entries[i].key.to_string(), tb.hwnd)),
+                Some(i) => actions.push(Action::Click(entries[i].key.to_string())),
+                None => {}
             }
         }
 
@@ -375,7 +371,7 @@ impl Drop for Preview {
 
 impl Preview {
     fn new() -> Self {
-        let hwnd = win::create_window();
+        let hwnd = win::create_window(false);
         Self {
             hwnd,
             surface: Surface::new(),
@@ -493,7 +489,7 @@ impl Preview {
         let close_btn = |card: &Rect| Rect::from_min_size(pos2(card.right() - 4.0 - CLOSE, card.top() + (TITLE_H - CLOSE) / 2.0), vec2(CLOSE, CLOSE));
         let on_close = hovered.is_some_and(|i| cur.is_some_and(|c| close_btn(&cards[i]).contains(c)));
         if let Some(i) = hovered
-            && f.clicks.iter().any(|&(h, right, _)| h == self.hwnd && !right)
+            && f.clicks.iter().any(|&(h, right)| h == self.hwnd && !right)
         {
             actions.push(if on_close { Action::CloseWindow(windows[i]) } else { Action::Activate(windows[i]) });
         }
@@ -544,10 +540,133 @@ impl Preview {
     }
 }
 
+// oxidock's own menu, sized like the taskbar's right-click menu (points).
+const MENU_W: f32 = 172.0; // fits the two labels below
+const MENU_ROW: f32 = 35.0;
+const MENU_ITEMS: [(&str, &str); 2] = [("\u{E73E}", "Start with Windows"), ("\u{E7E8}", "Quit oxidock")]; // check mark, power
+
+/// The tray icon: three rounded squares on a shelf, the middle one bigger, like a magnified dock.
+/// White on transparent like Windows 11's own tray icons; BGRA, straight alpha, top row first.
+// shortcut: white only, so it's faint on a light taskbar; pick black from the taskbar's colours if that matters.
+fn dock_glyph(n: usize) -> Vec<u8> {
+    // Rounded rectangles (left, top, right, bottom, corner radius), in units of the icon's size.
+    const SHAPES: [[f32; 5]; 4] = [
+        [0.03, 0.37, 0.25, 0.59, 0.06],
+        [0.33, 0.25, 0.67, 0.59, 0.08],
+        [0.75, 0.37, 0.97, 0.59, 0.06],
+        [0.03, 0.67, 0.97, 0.75, 0.04],
+    ];
+    let inside = |x: f32, y: f32| {
+        SHAPES.iter().any(|&[l, t, r, b, rad]| {
+            let qx = ((x - (l + r) / 2.0).abs() - ((r - l) / 2.0 - rad)).max(0.0);
+            let qy = ((y - (t + b) / 2.0).abs() - ((b - t) / 2.0 - rad)).max(0.0);
+            qx * qx + qy * qy <= rad * rad
+        })
+    };
+    // 4×4 samples per pixel for smooth edges.
+    let at = |p: usize, s: usize| (p as f32 + (s % 4) as f32 * 0.25 + 0.125) / n as f32;
+    (0..n * n)
+        .flat_map(|i| {
+            let hits = (0..16).filter(|&s| inside(at(i % n, s), at(i / n, s / 4))).count();
+            [255, 255, 255, (hits * 255 / 16) as u8]
+        })
+        .collect()
+}
+
+/// oxidock's own menu, opened from its tray icon and drawn like the taskbar's right-click menu. Unlike the
+/// dock it takes focus, as menus do, so Esc or a click anywhere else closes it.
+// shortcut: no arrow-key navigation, add it if the menu grows past two items.
+struct Menu {
+    hwnd: win::Hwnd,
+    surface: Surface,
+    /// Where it is (physical px), its scale, and whether Start with Windows is ticked.
+    open: Option<(RECT, f32, bool)>,
+    shown: bool,
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        win::remove_tray_icon(self.hwnd);
+        win::destroy_window(self.hwnd);
+    }
+}
+
+impl Menu {
+    fn new() -> Self {
+        let menu = Self { hwnd: win::create_window(true), surface: Surface::new(), open: None, shown: false };
+        menu.add_icon();
+        menu
+    }
+
+    fn add_icon(&self) {
+        let n = win::tray_icon_size();
+        win::add_tray_icon(self.hwnd, n, &dock_glyph(n));
+    }
+
+    /// Opens just above the taskbar from the cursor, to its right unless the monitor ends there.
+    fn open(&mut self, m: win::Monitor, taskbar_top: i32) {
+        let Some((x, _)) = win::cursor() else { return };
+        let s = m.scale;
+        let (w, h) = ((MENU_W * s).round() as i32, (MENU_ROW * MENU_ITEMS.len() as f32 * s).round() as i32);
+        let left = if x + w <= m.rect.right { x } else { x - w };
+        let bottom = taskbar_top - (2.0 * s).round() as i32;
+        win::take_dismissed();
+        self.open = Some((RECT { left, top: bottom - h, right: left + w, bottom }, s, win::autostart()));
+    }
+
+    fn close(&mut self) {
+        self.open = None;
+        if std::mem::replace(&mut self.shown, false) {
+            win::set_shown(self.hwnd, false);
+        }
+    }
+
+    /// Draws the open menu; returns the item clicked, if any.
+    fn update(&mut self, f: &Tick) -> Option<usize> {
+        let (rect, s, ticked) = self.open?;
+        if win::take_dismissed() || f.clicks.iter().any(|c| c.0 != self.hwnd) {
+            self.close();
+            return None;
+        }
+        let cur = win::cursor().map(|(x, y)| pos2((x - rect.left) as f32 / s, (y - rect.top) as f32 / s));
+        let size = vec2(MENU_W, MENU_ROW * MENU_ITEMS.len() as f32);
+        let hovered = cur.filter(|c| Rect::from_min_size(Pos2::ZERO, size).contains(*c)).map(|c| (c.y / MENU_ROW) as usize);
+        if hovered.is_some() && f.clicks.iter().any(|c| c.0 == self.hwnd) {
+            self.close();
+            return hovered;
+        }
+        self.surface.frame(self.hwnd, rect, s, f.now, |p| {
+            let panel = Rect::from_min_size(Pos2::ZERO, size);
+            p.rect_filled(panel, 8.0, Color32::from_rgb(44, 44, 44));
+            for (i, (icon, text)) in MENU_ITEMS.into_iter().enumerate() {
+                let row = Rect::from_min_size(pos2(0.0, i as f32 * MENU_ROW), vec2(MENU_W, MENU_ROW));
+                if i > 0 {
+                    p.hline(0.0..=MENU_W, row.top(), (1.0, Color32::from_gray(62)));
+                }
+                if hovered == Some(i) {
+                    p.rect_filled(row.shrink2(vec2(4.0, 3.0)), 4.0, Color32::from_gray(58));
+                }
+                // Start with Windows shows its check mark only while on, like Windows' own toggle items.
+                if i > 0 || ticked {
+                    p.text(pos2(22.0, row.center().y), egui::Align2::CENTER_CENTER, icon, FontId::new(16.0, render::icons()), Color32::WHITE);
+                }
+                p.text(pos2(42.0, row.center().y), egui::Align2::LEFT_CENTER, text, FontId::proportional(14.0), Color32::WHITE);
+            }
+            p.rect_stroke(panel, 8.0, (1.0, Color32::from_gray(62)), egui::StrokeKind::Inside);
+        });
+        if !std::mem::replace(&mut self.shown, true) {
+            win::set_shown(self.hwnd, true);
+            win::activate(self.hwnd); // focus, so clicking elsewhere or Esc dismisses it
+        }
+        None
+    }
+}
+
 struct Dock {
     state: Arc<Mutex<State>>,
     bars: Vec<Bar>,
     preview: Preview,
+    menu: Menu,
     monitors: Vec<win::Monitor>,
     bounces: HashMap<String, f64>,
     last_check: f64,
@@ -561,6 +680,7 @@ impl Dock {
             state,
             bars: Vec::new(),
             preview: Preview::new(),
+            menu: Menu::new(),
             monitors: Vec::new(),
             bounces: HashMap::new(),
             last_check: f64::MIN,
@@ -628,6 +748,22 @@ impl Dock {
             hover = hover.or(h.map(|h| (i, bar.monitor, h)));
         }
         self.preview.update(&f, hover, in_previews, &mut actions);
+        let (tray_clicked, tray_lost) = win::take_tray();
+        if tray_lost {
+            self.menu.add_icon();
+        }
+        // The menu opens above the taskbar the tray icon was clicked on, like the tray's own menus.
+        if let Some((x, y)) = win::cursor().filter(|_| tray_clicked)
+            && let Some(m) = self.monitors.iter().find(|m| (m.rect.left..m.rect.right).contains(&x) && (m.rect.top..m.rect.bottom).contains(&y))
+        {
+            self.preview.close();
+            self.menu.open(*m, taskbar_of(m).map_or(y, |t| win::window_rect(t.hwnd).top));
+        }
+        match self.menu.update(&f) {
+            Some(0) => win::set_autostart(!win::autostart()),
+            Some(1) => self.quit = true,
+            _ => {}
+        }
 
         for action in actions {
             match action {
@@ -650,15 +786,6 @@ impl Dock {
                 }
                 // The card goes once the app list refreshes and the window is really gone (it may ask to save first).
                 Action::CloseWindow(h) => win::close_window(h),
-                Action::DockMenu(owner) => {
-                    self.preview.close();
-                    let on = win::autostart();
-                    match win::popup_menu(owner, &[("Start with Windows", on), ("", false), ("Quit oxidock", false)]) {
-                        Some(0) => win::set_autostart(!on),
-                        Some(2) => self.quit = true,
-                        _ => {}
-                    }
-                }
             }
         }
         animating
@@ -716,5 +843,18 @@ mod tests {
         assert!((magnify(RANGE) - 1.0).abs() < 1e-6);
         assert!((magnify(RANGE * 5.0) - 1.0).abs() < 1e-6);
         assert!(magnify(RANGE / 2.0) > 1.0 && magnify(RANGE / 2.0) < MAX_SCALE);
+    }
+
+    #[test]
+    fn dock_glyph_shape() {
+        let n = 20;
+        let img = dock_glyph(n);
+        assert_eq!(img.len(), n * n * 4);
+        let alpha = |x: usize, y: usize| img[(y * n + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0); // transparent corner
+        assert_eq!(alpha(10, 8), 255); // inside the big middle square
+        assert_eq!(alpha(10, 12), 0); // gap between the squares and the shelf
+        assert_eq!(alpha(10, 14), 255); // the shelf
+        assert_eq!(alpha(2, 6), 0); // above the small left square: the middle one is taller
     }
 }

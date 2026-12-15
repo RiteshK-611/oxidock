@@ -70,9 +70,11 @@ cargo build --release
 | Hover a running app | Live previews of its windows |
 | Click a preview / its × | Switches to that window / closes it |
 | Right-click an app | The taskbar's own jump list |
-| Right-click an empty part of the dock, or <kbd>Shift</kbd> + right-click anywhere on it | oxidock's menu: **Start with Windows** and **Quit oxidock** |
+| Click oxidock's tray icon | oxidock's menu: **Start with Windows** and **Quit oxidock** |
 
 Only one copy runs at a time. Starting it again while it's running does nothing.
+
+oxidock's tray icon (three squares on a shelf) starts out hidden behind the **^** arrow in the notification area, like every new tray icon in Windows 11. To keep it in view, drag it onto the taskbar, or turn on oxidock under Settings > Personalization > Taskbar > Other system tray icons.
 
 ### Start with Windows
 

@@ -31,6 +31,10 @@ impl Surface {
             let family = InsertFontFamily { family: FontFamily::Proportional, priority: FontPriority::Highest };
             ctx.add_font(FontInsert::new("Segoe UI", FontData::from_static(font), vec![family]));
         }
+        if let Some(font) = segoe_icons() {
+            let family = InsertFontFamily { family: icons(), priority: FontPriority::Highest };
+            ctx.add_font(FontInsert::new("Segoe Fluent Icons", FontData::from_static(font), vec![family]));
+        }
         Self { ctx, textures: HashMap::new(), canvas: None, last: 0 }
     }
 
@@ -90,10 +94,23 @@ impl Surface {
 /// Segoe UI, so text matches the native taskbar. Read once and shared by every window's context.
 fn segoe() -> Option<&'static [u8]> {
     static FONT: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-    *FONT.get_or_init(|| {
-        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        std::fs::read(format!("{dir}\\Fonts\\segoeui.ttf")).ok().map(|b| &*Box::leak(b.into_boxed_slice()))
-    })
+    *FONT.get_or_init(|| system_font("segoeui.ttf"))
+}
+
+/// Windows 11's own icon font, the one its menus draw their icons with.
+fn segoe_icons() -> Option<&'static [u8]> {
+    static FONT: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    *FONT.get_or_init(|| system_font("SegoeIcons.ttf"))
+}
+
+/// The font family for Segoe Fluent Icons glyphs (Private Use Area code points, e.g. '\u{E7E8}' for power).
+pub fn icons() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+fn system_font(file: &str) -> Option<&'static [u8]> {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    std::fs::read(format!("{dir}\\Fonts\\{file}")).ok().map(|b| &*Box::leak(b.into_boxed_slice()))
 }
 
 fn frame_hash(prims: &[ClippedPrimitive], rect: RECT) -> u64 {
