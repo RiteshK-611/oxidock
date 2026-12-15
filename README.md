@@ -43,12 +43,15 @@ Measured on Windows 11 (build 26300), 1920×1080, 8 logical CPUs, release build:
 
 ## Getting started
 
-### Requirements
+### Download
 
-- Windows 11 with the taskbar at the bottom of the screen
-- A recent stable [Rust](https://rustup.rs) toolchain (developed with 1.100)
+Grab `oxidock.exe` from the [latest release](https://github.com/RiteshK-611/oxidock/releases/latest) and run it. There's nothing to install. The executable isn't code-signed yet, so Windows SmartScreen may warn you the first time: click **More info**, then **Run anyway**.
 
-### Build and run
+Requires Windows 11 with the taskbar at the bottom of the screen.
+
+### Build from source
+
+Needs a recent stable [Rust](https://rustup.rs) toolchain (developed with 1.100).
 
 ```powershell
 git clone https://github.com/RiteshK-611/oxidock.git
@@ -117,6 +120,17 @@ Pull requests are welcome.
 4. Open a pull request that describes what changed and why, with a screenshot or GIF for anything visual.
 
 For larger changes, please open an issue first so we can agree on the approach.
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, then push a matching tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The [Release workflow](.github/workflows/release.yml) tests and builds the dock on Windows, then publishes a GitHub release with `oxidock.exe` and a zip.
 
 ## License
 
