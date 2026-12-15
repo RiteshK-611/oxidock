@@ -54,10 +54,10 @@ Measured on Windows 11 (build 26300), 1920×1080, 8 logical CPUs, release build:
 git clone https://github.com/RiteshK-611/oxidock.git
 cd oxidock
 cargo build --release
-.\target\release\dock.exe
+.\target\release\oxidock.exe
 ```
 
-To start it with Windows, press <kbd>Win</kbd>+<kbd>R</kbd>, open `shell:startup` and put a shortcut to `dock.exe` in that folder.
+To start it with Windows, press <kbd>Win</kbd>+<kbd>R</kbd>, open `shell:startup` and put a shortcut to `oxidock.exe` in that folder.
 
 ### Using it
 
@@ -105,7 +105,7 @@ Found a bug or have an idea? [Open an issue](https://github.com/RiteshK-611/oxid
 - Taskbar settings that differ from the default (auto-hide, alignment, small icons)
 - What you did, what you expected, and what happened. A screenshot or short recording helps a lot.
 
-If your taskbar is ever left in a strange state, end `dock.exe` in Task Manager. The watcher restores it, and signing out and back in resets it completely.
+If your taskbar is ever left in a strange state, end `oxidock.exe` in Task Manager. The watcher restores it, and signing out and back in resets it completely.
 
 ## Contributing
 

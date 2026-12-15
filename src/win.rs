@@ -336,7 +336,7 @@ fn tray_windows() -> Vec<HWND> {
 /// Two docks would draw over each other.
 pub fn already_running() -> bool {
     unsafe {
-        let _mutex = CreateMutexW(None, false, w!("Local\\rkokam.Dock")); // leaked: held for the process lifetime
+        let _mutex = CreateMutexW(None, false, w!("Local\\oxidock")); // leaked: held for the process lifetime
         GetLastError() == ERROR_ALREADY_EXISTS
     }
 }
@@ -414,7 +414,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Its fully transparent pixels let the mouse through.
 pub fn create_window() -> Hwnd {
     unsafe {
-        let class = w!("RkokamDock");
+        let class = w!("Oxidock");
         let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -426,7 +426,7 @@ pub fn create_window() -> Hwnd {
         };
         RegisterClassExW(&wc); // fails harmlessly once the class exists
         let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-        let h = CreateWindowExW(ex, class, w!("Dock"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None);
+        let h = CreateWindowExW(ex, class, w!("oxidock"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None);
         h.map_or(0, |h| h.0 as Hwnd)
     }
 }
