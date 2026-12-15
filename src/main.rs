@@ -593,6 +593,10 @@ impl Dock {
         self.last_now = now;
         if now - self.last_check > 1.0 {
             self.last_check = now;
+            // The watcher is started here, and again if it's ended, so the taskbar always gets restored.
+            if !win::watcher_running() {
+                spawn_self(&["--guard", &std::process::id().to_string()]);
+            }
             let monitors = win::monitors();
             if monitors != self.monitors {
                 self.preview.close();
@@ -672,6 +676,7 @@ fn main() {
         // Spawned once more so its parent is gone and Task Manager doesn't group (and end) it with the dock.
         (Some("--guard"), Some(pid)) => return spawn_self(&["--watch", pid]),
         (Some("--watch"), Some(pid)) => {
+            win::hold_watcher();
             win::wait_for_exit(pid.parse().unwrap_or(0));
             return win::restore_taskbars();
         }
@@ -682,7 +687,6 @@ fn main() {
         return;
     }
     win::com_init(); // UI Automation, for the taskbar buttons' right-click menus
-    spawn_self(&["--guard", &std::process::id().to_string()]);
     let _restore = RestoreTaskbars;
     let mut dock = Dock::new(apps::spawn(SPREAD));
     let start = Instant::now();

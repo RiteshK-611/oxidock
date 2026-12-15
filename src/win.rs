@@ -335,8 +335,22 @@ fn tray_windows() -> Vec<HWND> {
 
 /// Two docks would draw over each other.
 pub fn already_running() -> bool {
+    hold(w!("Local\\oxidock"))
+}
+
+/// Marks this process as the watcher, for [`watcher_running`].
+pub fn hold_watcher() {
+    hold(w!("Local\\oxidock.watcher"));
+}
+
+pub fn watcher_running() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\oxidock.watcher")) }.map(|h| unsafe { CloseHandle(h) }).is_ok()
+}
+
+/// Takes a named mutex for the rest of the process's life; returns whether it already existed.
+fn hold(name: PCWSTR) -> bool {
     unsafe {
-        let _mutex = CreateMutexW(None, false, w!("Local\\oxidock")); // leaked: held for the process lifetime
+        let _mutex = CreateMutexW(None, false, name); // leaked: held for the process lifetime
         GetLastError() == ERROR_ALREADY_EXISTS
     }
 }
