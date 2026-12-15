@@ -73,7 +73,8 @@ enum Action {
     Menu(String, win::Hwnd),
     Activate(win::Hwnd),
     CloseWindow(win::Hwnd),
-    Quit,
+    /// oxidock's own menu, owned by this bar window.
+    DockMenu(win::Hwnd),
 }
 
 // Vector versions of the native Start / Search / Task View icons, so they stay sharp when magnified.
@@ -115,7 +116,7 @@ struct Tick<'a> {
     apps: &'a [App],
     fg: win::Hwnd,
     bounces: &'a HashMap<String, f64>,
-    clicks: &'a [(win::Hwnd, bool)],
+    clicks: &'a [(win::Hwnd, bool, bool)],
 }
 
 /// The app icon under the cursor, and where its previews open (physical px: centre x, bottom y).
@@ -268,13 +269,13 @@ impl Bar {
         // Over the previews, their icon stays the hovered one.
         let hovered = if hold { entries.iter().position(|e| Some(e.key) == preview) } else { hovered };
 
-        for &(_, right) in f.clicks.iter().filter(|c| c.0 == self.hwnd) {
+        for &(_, right, shift) in f.clicks.iter().filter(|c| c.0 == self.hwnd) {
             match hovered {
-                // The dock never has keyboard focus, so ask Windows for Shift.
-                _ if right && win::shift_down() => actions.push(Action::Quit),
-                Some(i) if right => actions.push(Action::Menu(entries[i].key.to_string(), tb.hwnd)),
-                Some(i) => actions.push(Action::Click(entries[i].key.to_string())),
-                None => {}
+                Some(i) if !right => actions.push(Action::Click(entries[i].key.to_string())),
+                Some(i) if !shift => actions.push(Action::Menu(entries[i].key.to_string(), tb.hwnd)),
+                // Empty dock, or Shift held: oxidock's own menu.
+                _ if right => actions.push(Action::DockMenu(self.hwnd)),
+                _ => {}
             }
         }
 
@@ -492,7 +493,7 @@ impl Preview {
         let close_btn = |card: &Rect| Rect::from_min_size(pos2(card.right() - 4.0 - CLOSE, card.top() + (TITLE_H - CLOSE) / 2.0), vec2(CLOSE, CLOSE));
         let on_close = hovered.is_some_and(|i| cur.is_some_and(|c| close_btn(&cards[i]).contains(c)));
         if let Some(i) = hovered
-            && f.clicks.iter().any(|&(h, right)| h == self.hwnd && !right)
+            && f.clicks.iter().any(|&(h, right, _)| h == self.hwnd && !right)
         {
             actions.push(if on_close { Action::CloseWindow(windows[i]) } else { Action::Activate(windows[i]) });
         }
@@ -649,7 +650,15 @@ impl Dock {
                 }
                 // The card goes once the app list refreshes and the window is really gone (it may ask to save first).
                 Action::CloseWindow(h) => win::close_window(h),
-                Action::Quit => self.quit = true,
+                Action::DockMenu(owner) => {
+                    self.preview.close();
+                    let on = win::autostart();
+                    match win::popup_menu(owner, &[("Start with Windows", on), ("", false), ("Quit oxidock", false)]) {
+                        Some(0) => win::set_autostart(!on),
+                        Some(2) => self.quit = true,
+                        _ => {}
+                    }
+                }
             }
         }
         animating

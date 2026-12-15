@@ -45,7 +45,7 @@ Measured on Windows 11 (build 26300), 1920×1080, 8 logical CPUs, release build:
 
 ### Download
 
-Grab `oxidock.exe` from the [latest release](https://github.com/RiteshK-611/oxidock/releases/latest) and run it. There's nothing to install. The executable isn't code-signed yet, so Windows SmartScreen may warn you the first time: click **More info**, then **Run anyway**.
+Grab `oxidock.exe` from the [latest release](https://github.com/RiteshK-611/oxidock/releases/latest), put it in a folder it can stay in (for example `%LOCALAPPDATA%\Programs\oxidock`) and run it. There's nothing to install. The executable isn't code-signed yet, so Windows SmartScreen may warn you the first time: click **More info**, then **Run anyway**.
 
 Requires Windows 11 with the taskbar at the bottom of the screen.
 
@@ -60,8 +60,6 @@ cargo build --release
 .\target\release\oxidock.exe
 ```
 
-To start it with Windows, press <kbd>Win</kbd>+<kbd>R</kbd>, open `shell:startup` and put a shortcut to `oxidock.exe` in that folder.
-
 ### Using it
 
 | Action | Result |
@@ -72,9 +70,25 @@ To start it with Windows, press <kbd>Win</kbd>+<kbd>R</kbd>, open `shell:startup
 | Hover a running app | Live previews of its windows |
 | Click a preview / its × | Switches to that window / closes it |
 | Right-click an app | The taskbar's own jump list |
-| <kbd>Shift</kbd> + right-click the dock | Quits and restores the normal taskbar |
+| Right-click an empty part of the dock, or <kbd>Shift</kbd> + right-click anywhere on it | oxidock's menu: **Start with Windows** and **Quit oxidock** |
 
 Only one copy runs at a time. Starting it again while it's running does nothing.
+
+### Start with Windows
+
+Tick **Start with Windows** in oxidock's menu. It's added to your own startup apps, so no admin rights are needed, and you'll also find it under Task Manager › Startup apps. If you move `oxidock.exe` to another folder, the tick goes off: tick it again from the new location.
+
+### Update
+
+Quit oxidock from its menu, replace `oxidock.exe` with the new one and start it again. If Start with Windows was on and the path didn't change, it stays on.
+
+### Uninstall
+
+1. Untick **Start with Windows** in oxidock's menu.
+2. Choose **Quit oxidock**. Your normal taskbar comes back straight away.
+3. Delete `oxidock.exe`.
+
+That's all. oxidock writes nothing else to your PC: no other registry entries, files or settings.
 
 ## How it works
 

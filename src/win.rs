@@ -8,6 +8,7 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToBSTR;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
@@ -409,15 +410,17 @@ fn monitor_rect(h: HWND) -> RECT {
 }
 
 thread_local! {
-    /// Mouse-ups on our windows since the last `take_clicks`: (window, right button).
-    static CLICKS: std::cell::RefCell<Vec<(Hwnd, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Mouse-ups on our windows since the last `take_clicks`: (window, right button, Shift held).
+    static CLICKS: std::cell::RefCell<Vec<(Hwnd, bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            CLICKS.with_borrow_mut(|c| c.push((h.0 as Hwnd, msg == WM_RBUTTONUP)));
+            // Shift as it was at the click: by the time the dock handles it, the key may be up again.
+            let shift = wp.0 & 0x0004 != 0; // MK_SHIFT
+            CLICKS.with_borrow_mut(|c| c.push((h.0 as Hwnd, msg == WM_RBUTTONUP, shift)));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
@@ -466,7 +469,7 @@ pub fn pump() {
     }
 }
 
-pub fn take_clicks() -> Vec<(Hwnd, bool)> {
+pub fn take_clicks() -> Vec<(Hwnd, bool, bool)> {
     CLICKS.with_borrow_mut(std::mem::take)
 }
 
@@ -700,11 +703,6 @@ pub fn is_visible(h: Hwnd) -> bool {
     unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
 }
 
-pub fn shift_down() -> bool {
-    let state = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) };
-    state < 0 // high bit set = currently held
-}
-
 pub fn activate(h: Hwnd) {
     unsafe {
         if IsIconic(hwnd(h)).as_bool() {
@@ -723,6 +721,75 @@ pub fn close_window(h: Hwnd) {
     let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
+/// Shows a menu of `(text, ticked)` items at the cursor and waits for a choice; `None` if dismissed.
+/// An empty text makes a separator.
+pub fn popup_menu(owner: Hwnd, items: &[(&str, bool)]) -> Option<usize> {
+    let (x, y) = cursor()?;
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, &(text, ticked)) in items.iter().enumerate() {
+            let flags = if text.is_empty() { MF_SEPARATOR } else if ticked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(text));
+        }
+        // The owner must be in front, or the menu doesn't close when clicking elsewhere.
+        let _ = SetForegroundWindow(hwnd(owner));
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, None, hwnd(owner), None);
+        let _ = PostMessageW(Some(hwnd(owner)), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        (id.0 as usize).checked_sub(1)
+    }
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+/// What the Run key should hold to start this exe at sign-in.
+fn run_command() -> Option<HSTRING> {
+    std::env::current_exe().ok().map(|p| HSTRING::from(format!("\"{}\"", p.display())))
+}
+
+/// Does Windows start this exe (at its current path) when the user signs in?
+pub fn autostart() -> bool {
+    let mut buf = [0u16; 1024];
+    let mut len = size_of_val(&buf) as u32;
+    let found = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("oxidock"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut len)) };
+    let value = &buf[..(len as usize / 2).saturating_sub(1)]; // without the trailing NUL
+    found.is_ok() && run_command().is_some_and(|c| value == &*c)
+}
+
+pub fn set_autostart(on: bool) {
+    unsafe {
+        match run_command().filter(|_| on) {
+            Some(cmd) => {
+                let bytes = (cmd.len() + 1) * 2; // with the trailing NUL
+                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("oxidock"), REG_SZ.0, Some(cmd.as_ptr() as _), bytes as u32);
+                // Clears an earlier "Disabled" from Task Manager's Startup apps, which would otherwise still win.
+                let approved = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, approved, w!("oxidock"));
+            }
+            None => {
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("oxidock"));
+            }
+        }
+    }
+}
+
 pub fn exe_stem(path: &str) -> String {
     Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_round_trip() {
+        let exists = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("oxidock"), RRF_RT_REG_SZ, None, None, None) }.is_ok();
+        if exists {
+            return; // a real "Start with Windows" setting: leave it alone
+        }
+        set_autostart(true);
+        assert!(autostart());
+        set_autostart(false);
+        assert!(!autostart());
+    }
 }
