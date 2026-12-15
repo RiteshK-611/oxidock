@@ -36,8 +36,8 @@ Measured on Windows 11 (build 26300), 1920×1080, 8 logical CPUs, release build:
 | Source | ~1,700 lines of Rust in 4 files |
 | Direct dependencies | 2 ([`egui`](https://github.com/emilk/egui) for shapes and text, [`windows`](https://github.com/microsoft/windows-rs) for Win32) |
 | Executable | 4.7 MB, single `.exe`, no installer, no runtime |
-| Memory | ~25 MB private (~65 MB working set) + ~19 MB working set for the watcher |
-| CPU at idle | ~0.9 % of total CPU (cursor polled every 50 ms, app list refreshed every 500 ms) |
+| Memory | ~16 MB, plus ~3.4 MB for the watcher (Task Manager, private working set) |
+| CPU at idle | 0 % in Task Manager; ~0.4–0.9 % of total CPU measured over 30 s (cursor polled every 50 ms, app list refreshed every 500 ms) |
 | Magnification | 30 pt resting icons → 60 pt under the cursor |
 | Preview delay | 350 ms hover to open, 300 ms grace to reach the cards |
 
