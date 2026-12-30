@@ -86,9 +86,10 @@ pub fn item_icon(item: &IShellItem2, size: i32) -> Option<Icon> {
         if rows == 0 {
             return None;
         }
-        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); // BGRA -> RGBA
-        if px.chunks_exact(4).all(|p| p[3] == 0) {
-            px.chunks_exact_mut(4).for_each(|p| p[3] = 255); // icon without alpha channel
+        let pixels = px.as_chunks_mut::<4>().0;
+        pixels.iter_mut().for_each(|p| p.swap(0, 2)); // BGRA -> RGBA
+        if pixels.iter().all(|p| p[3] == 0) {
+            pixels.iter_mut().for_each(|p| p[3] = 255); // icon without alpha channel
         }
         Some(([w as usize, h as usize], px))
     }
@@ -108,6 +109,7 @@ pub fn launch(target: &str) {
 #[derive(Clone)]
 pub struct Taskbar {
     pub hwnd: Hwnd,
+    pub primary: bool,
     pub rect: RECT,
     pub cover: RECT,
     pub hole: RECT,
@@ -122,18 +124,42 @@ pub fn uia() -> Option<IUIAutomation> {
     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() }
 }
 
-/// Reads every visible taskbar via UI Automation. Also returns the primary taskbar's pinned app IDs, in order,
-/// and the app buttons on every taskbar.
+/// The left and right of the taskbar's hole: `spread` past the `buttons`, stopping at `limits` and at the Widgets
+/// button on whichever side it is. A left-aligned taskbar has no room on the left, so the dock moves right and
+/// the hole gets that room there instead.
+fn hole_span(buttons: (i32, i32), spread: i32, mut limits: (i32, i32), widgets: Option<(i32, i32)>) -> (i32, i32) {
+    match widgets {
+        Some((l, r)) if l + r < buttons.0 + buttons.1 => limits.0 = limits.0.max(r),
+        Some((l, _)) => limits.1 = limits.1.min(l),
+        None => {}
+    }
+    let cut_off = (limits.0 - (buttons.0 - spread)).max(0);
+    ((buttons.0 - spread).max(limits.0), (buttons.1 + spread + cut_off).min(limits.1))
+}
+
+/// A horizontal bar at the bottom edge of its monitor `m`, shown or auto-hidden below it. Windows can also put
+/// the taskbar at the top or a side; the dock leaves those alone.
+fn at_bottom(t: RECT, m: RECT) -> bool {
+    t.right - t.left > t.bottom - t.top && t.bottom >= m.bottom
+}
+
+/// Is this taskbar one the dock can cover: visible and [`at_bottom`]?
+pub fn is_bottom_taskbar(h: Hwnd) -> bool {
+    let t = window_rect(h);
+    is_visible(h) && at_bottom(t, monitor_rect(t))
+}
+
+/// Reads every visible bottom taskbar via UI Automation, each with its app buttons (pinned and running) in order.
 /// `spread_pt` is how far the magnified dock can grow past the buttons on each side.
-pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<Button>, Vec<Taskbar>) {
-    let (mut pins, mut apps, mut bars): (_, Vec<Button>, _) = (Vec::new(), Vec::new(), Vec::new());
+pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> Vec<(Taskbar, Vec<Button>)> {
+    let mut bars = Vec::new();
     for tray in tray_windows() {
         unsafe {
-            if !IsWindowVisible(tray).as_bool() {
-                continue; // auto-hidden, or hidden for a full-screen app
+            if !is_bottom_taskbar(tray.0 as Hwnd) {
+                continue; // moved to the top or a side, or hidden (auto-hide, full-screen app)
             }
             let t = window_rect(tray.0 as Hwnd);
-            let m = monitor_rect(tray);
+            let m = monitor_rect(t);
             if t.left < m.left || t.top < m.top || t.right > m.right || t.bottom > m.bottom {
                 continue; // auto-hidden or sliding: the last read from when it was fully shown stays valid
             }
@@ -150,9 +176,11 @@ pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<B
             })();
             let Ok(all) = all else { continue };
             // The hole may not reach the Widgets button on the left or the tray icons on the right.
-            let (mut left_limit, mut right_limit) = (t.left, t.right);
+            let (left_limit, mut right_limit) = (t.left, t.right);
+            let mut widgets: Option<RECT> = None;
             let mut buttons: Option<RECT> = None;
             let mut system = Vec::new();
+            let mut apps: Vec<Button> = Vec::new();
             let mut last_app: Option<usize> = None;
             for i in 0..all.Length().unwrap_or(0) {
                 let Ok(e) = all.GetElement(i) else { continue };
@@ -166,7 +194,7 @@ pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<B
                     continue;
                 }
                 if id == "WidgetsButton" {
-                    left_limit = left_limit.max(r.right);
+                    widgets = Some(r);
                 }
                 if class.starts_with("SystemTray.") {
                     right_limit = right_limit.min(r.left);
@@ -186,13 +214,7 @@ pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<B
                 last_app = None;
                 if is_app && let Some(id) = id.strip_prefix("Appid: ") {
                     let name = e.CachedName().map(|s| s.display().to_string()).unwrap_or_default();
-                    // shortcut: English-only "pinned" / "running window" suffix checks, use the Taskband registry blob if localisation matters.
-                    if primary && name.ends_with(" pinned") {
-                        pins.push(id.to_string());
-                    }
-                    let label = name.strip_suffix(" pinned").unwrap_or(&name);
-                    let label = label.rsplit_once(" - ").filter(|(_, n)| n.contains(" running window")).map_or(label, |(l, _)| l);
-                    apps.push(Button { id: id.to_string(), name: label.to_string(), badge: false });
+                    apps.push(Button { id: id.to_string(), name, badge: false });
                     last_app = Some(apps.len() - 1);
                 }
             }
@@ -202,12 +224,8 @@ pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<B
             let spread = (spread_pt * GetDpiForWindow(tray) as f32 / 96.0) as i32;
             // Up to the very top, so the taskbar's edge line isn't drawn over magnified icons (the dock redraws it).
             // 1px inside the `cover` bottom, so rounding never exposes the desktop behind.
-            let hole = RECT {
-                left: (b.left - spread).max(left_limit),
-                right: (b.right + spread).min(right_limit),
-                top: t.top,
-                bottom: cover.bottom - 1,
-            };
+            let (left, right) = hole_span((b.left, b.right), spread, (left_limit, right_limit), widgets.map(|w| (w.left, w.right)));
+            let hole = RECT { left, right, top: t.top, bottom: cover.bottom - 1 };
             // Lowest body rows of empty taskbar just outside the hole: dock icons never reach them,
             // and the median skips a stray hover highlight.
             let side = |dir: i32, edge: i32| {
@@ -215,14 +233,15 @@ pub fn read_taskbars(uia: &IUIAutomation, spread_pt: f32) -> (Vec<String>, Vec<B
             };
             let colors = [side(-1, hole.left), side(1, hole.right)];
             let edge = screen_color([hole.left - 8, hole.left - 16, hole.right + 8, hole.right + 16].into_iter().map(|x| (x, t.top)));
-            bars.push(Taskbar { hwnd: tray.0 as Hwnd, rect: t, cover, hole, system, colors, edge });
+            bars.push((Taskbar { hwnd: tray.0 as Hwnd, primary, rect: t, cover, hole, system, colors, edge }, apps));
         }
     }
-    (pins, apps, bars)
+    bars
 }
 
-/// An app button on a taskbar: its app ID, the app name it shows, and whether it has a badge.
-#[derive(Clone)]
+/// An app button on a taskbar: its app ID, its label (the app name, maybe followed by its state in the display
+/// language, like " - 1 running window pinned"), and whether it has a badge.
+#[derive(Clone, PartialEq)]
 pub struct Button {
     pub id: String,
     pub name: String,
@@ -404,9 +423,12 @@ pub fn window_rect(h: Hwnd) -> RECT {
     r
 }
 
-fn monitor_rect(h: HWND) -> RECT {
+/// The monitor a taskbar at `t` belongs to. Goes by its top centre: auto-hidden, most of it can hang over
+/// onto the monitor below.
+fn monitor_rect(t: RECT) -> RECT {
+    let top = POINT { x: (t.left + t.right) / 2, y: t.top };
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(top, MONITOR_DEFAULTTONEAREST), &mut mi) };
     mi.rcMonitor
 }
 
@@ -511,36 +533,16 @@ pub fn take_tray() -> (bool, bool) {
     TRAY.replace((false, false))
 }
 
-/// The tray's icon size in px: 16 at 100 % scaling, 20 at 125 %, ...
-pub fn tray_icon_size() -> usize {
-    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as usize
-}
-
-/// Shows a `size`×`size` icon (BGRA, straight alpha, top row first) in the notification area. Clicks on it
-/// reach window `h`, see [`take_tray`]. Adding it again replaces it.
-pub fn add_tray_icon(h: Hwnd, size: usize, bgra: &[u8]) {
+/// Shows the exe's icon (resource 1) in the notification area. Clicks on it reach window `h`, see
+/// [`take_tray`]. Adding it again replaces it.
+pub fn add_tray_icon(h: Hwnd) {
     unsafe {
-        let s = size as i32;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: s,
-                biHeight: -s, // top-down rows
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len().min(size * size * 4));
-        let mask = CreateBitmap(s, s, 1, 1, None); // unused with a 32-bit colour bitmap, but required
-        let icon = CreateIconIndirect(&ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() });
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        let Ok(icon) = icon else { return };
+        // The tray's icon size: 16px at 100 % scaling, 20 at 125 %, ...
+        let s = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()).max(16);
+        let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let id = PCWSTR(std::ptr::without_provenance(1)); // MAKEINTRESOURCE(1)
+        let Ok(icon) = LoadImageW(Some(instance), id, IMAGE_ICON, s, s, LR_DEFAULTCOLOR) else { return };
+        let icon = HICON(icon.0);
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd(h),
@@ -670,7 +672,6 @@ impl Thumb {
             opacity: 255,
             fVisible: TRUE,
             fSourceClientAreaOnly: FALSE,
-            ..Default::default()
         };
         let _ = unsafe { DwmUpdateThumbnailProperties(self.id, &props) };
     }
@@ -693,6 +694,11 @@ pub fn fullscreen_on(mon: RECT) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || matches!(class_name(fg).as_str(), "Progman" | "WorkerW") {
+            return false;
+        }
+        // With an auto-hiding taskbar a maximized window covers the monitor too, its invisible borders included.
+        // Full-screen apps drop the title bar, even the ones that stay maximized.
+        if IsZoomed(fg).as_bool() && GetWindowLongPtrW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
             return false;
         }
         let mut r = RECT::default();
@@ -793,6 +799,10 @@ pub fn is_visible(h: Hwnd) -> bool {
     unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
 }
 
+pub fn exists(h: Hwnd) -> bool {
+    unsafe { IsWindow(Some(hwnd(h))) }.as_bool()
+}
+
 pub fn activate(h: Hwnd) {
     unsafe {
         if IsIconic(hwnd(h)).as_bool() {
@@ -851,6 +861,25 @@ pub fn exe_stem(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hole_around_the_buttons() {
+        assert_eq!(hole_span((800, 1100), 60, (0, 1700), None), (740, 1160)); // centred
+        assert_eq!(hole_span((800, 1100), 60, (0, 1700), Some((0, 760))), (760, 1180)); // Widgets on the left
+        assert_eq!(hole_span((0, 300), 60, (0, 1700), Some((1500, 1650))), (0, 420)); // left-aligned
+    }
+
+    #[test]
+    fn only_bottom_taskbars() {
+        let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bar = |left, top, right, bottom| at_bottom(RECT { left, top, right, bottom }, m);
+        assert!(bar(0, 1020, 1920, 1080)); // shown
+        assert!(bar(0, 1078, 1920, 1138)); // auto-hidden
+        assert!(!bar(0, 0, 1920, 60)); // top
+        assert!(!bar(0, -58, 1920, 2)); // top, auto-hidden
+        assert!(!bar(0, 0, 60, 1080)); // left
+        assert!(!bar(1860, 0, 1920, 1080)); // right
+    }
 
     #[test]
     fn autostart_round_trip() {

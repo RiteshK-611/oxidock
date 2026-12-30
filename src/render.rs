@@ -190,7 +190,7 @@ fn draw(buf: &mut [u8], w: i32, h: i32, ppp: f32, cp: &ClippedPrimitive, texture
     let c = cp.clip_rect;
     let px = |v: f32| (v * ppp).round().max(0.0) as i32; // saturates for an infinite clip
     let clip = [px(c.min.x), px(c.min.y), px(c.max.x).min(w), px(c.max.y).min(h)];
-    for t in mesh.indices.chunks_exact(3) {
+    for t in mesh.indices.as_chunks::<3>().0 {
         let v = [t[0], t[1], t[2]].map(|i| &mesh.vertices[i as usize]);
         triangle(buf, w, clip, ppp, v, tex);
     }

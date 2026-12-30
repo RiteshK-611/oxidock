@@ -13,13 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml" }
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - name: Package
         shell: pwsh
         run: |
           $zip = "oxidock-${{ github.ref_name }}-windows-x64.zip"
-          Compress-Archive -Path target/release/oxidock.exe, README.md -DestinationPath $zip
+          Compress-Archive -Path target/release/oxidock.exe, README.md, LICENSE -DestinationPath $zip
           "ZIP=$zip" >> $env:GITHUB_ENV
       - name: Publish
         shell: pwsh
